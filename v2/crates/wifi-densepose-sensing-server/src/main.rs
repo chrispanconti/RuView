@@ -74,6 +74,9 @@ use vital_signs::{VitalSignDetector, VitalSigns};
 // ADR-022 Phase 3: Multi-BSSID pipeline integration
 use wifi_densepose_wifiscan::parse_netsh_output as parse_netsh_bssid_output;
 use wifi_densepose_wifiscan::{BssidRegistry, WindowsWifiPipeline};
+// ADR-025: macOS CoreWLAN scanning via the mac_wifi Swift helper
+#[cfg(target_os = "macos")]
+use wifi_densepose_wifiscan::MacosCoreWlanScanner;
 
 // Accuracy sprint: Kalman tracker, multistatic fusion, field model
 use wifi_densepose_signal::ruvsense::field_model::{CalibrationStatus, FieldModel};
@@ -131,9 +134,14 @@ struct Args {
     #[command(flatten)]
     mqtt_opts: wifi_densepose_sensing_server::cli::MqttArgs,
 
-    /// Data source: auto, wifi, esp32, simulate
+    /// Data source: auto, wifi, macos, esp32, simulate
     #[arg(long, default_value = "auto")]
     source: String,
+
+    /// Path to the macOS CoreWLAN scan helper binary (ADR-025). Used with
+    /// `--source macos`. Build it with `tools/macos-wifi-scan/build.sh`.
+    #[arg(long, default_value = "mac_wifi", env = "MAC_WIFI_HELPER")]
+    mac_wifi_helper: String,
 
     /// Run vital sign detection benchmark (1000 frames) and exit
     #[arg(long)]
@@ -2618,16 +2626,42 @@ fn parse_netsh_interfaces_output(output: &str) -> Option<(f64, f64, String)> {
     }
 }
 
-async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
+/// Which platform scanner feeds the multi-BSSID pipeline.
+///
+/// The 8-stage signal-intelligence pipeline downstream of the scan is
+/// platform-agnostic (`Vec<BssidObservation>` in); only the scan itself
+/// differs per OS (ADR-022 Windows `netsh`, ADR-025 macOS CoreWLAN).
+#[derive(Clone)]
+enum WifiScanBackend {
+    /// Windows `netsh wlan show networks mode=bssid` (ADR-022).
+    Netsh,
+    /// macOS CoreWLAN via the `mac_wifi` Swift helper at this path (ADR-025).
+    #[cfg(target_os = "macos")]
+    MacosHelper(String),
+}
+
+impl WifiScanBackend {
+    /// Prefix for the `source` label exposed on REST/WS updates.
+    fn source_prefix(&self) -> &'static str {
+        match self {
+            WifiScanBackend::Netsh => "wifi",
+            #[cfg(target_os = "macos")]
+            WifiScanBackend::MacosHelper(_) => "macos",
+        }
+    }
+}
+
+async fn windows_wifi_task(state: SharedState, tick_ms: u64, backend: WifiScanBackend) {
     let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
     let mut seq: u32 = 0;
 
     // ADR-022 Phase 3: Multi-BSSID pipeline state (kept across ticks)
     let mut registry = BssidRegistry::new(32, 30);
     let mut pipeline = WindowsWifiPipeline::new();
+    let source_prefix = backend.source_prefix();
 
     info!(
-        "Windows WiFi multi-BSSID pipeline active (tick={}ms, max_bssids=32)",
+        "{source_prefix} multi-BSSID pipeline active (tick={}ms, max_bssids=32)",
         tick_ms
     );
 
@@ -2636,39 +2670,61 @@ async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
         seq += 1;
 
         // ── Step 1: Run multi-BSSID scan via spawn_blocking ──────────
-        // NetshBssidScanner is not Send, so we run `netsh` and parse
-        // the output inside a blocking closure.
-        let bssid_scan_result = tokio::task::spawn_blocking(|| {
-            let output = std::process::Command::new("netsh")
-                .args(["wlan", "show", "networks", "mode=bssid"])
-                .output()
-                .map_err(|e| format!("netsh bssid scan failed: {e}"))?;
+        // Neither scanner is Send, so scan + parse run inside a
+        // blocking closure.
+        let bssid_scan_result = match &backend {
+            WifiScanBackend::Netsh => {
+                tokio::task::spawn_blocking(|| {
+                    let output = std::process::Command::new("netsh")
+                        .args(["wlan", "show", "networks", "mode=bssid"])
+                        .output()
+                        .map_err(|e| format!("netsh bssid scan failed: {e}"))?;
 
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(format!(
-                    "netsh exited with {}: {}",
-                    output.status,
-                    stderr.trim()
-                ));
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        return Err(format!(
+                            "netsh exited with {}: {}",
+                            output.status,
+                            stderr.trim()
+                        ));
+                    }
+
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    parse_netsh_bssid_output(&stdout).map_err(|e| format!("parse error: {e}"))
+                })
+                .await
             }
+            #[cfg(target_os = "macos")]
+            WifiScanBackend::MacosHelper(helper_path) => {
+                let helper_path = helper_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    MacosCoreWlanScanner::with_path(helper_path)
+                        .scan_sync()
+                        .map_err(|e| format!("mac_wifi scan failed: {e}"))
+                })
+                .await
+            }
+        };
 
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            parse_netsh_bssid_output(&stdout).map_err(|e| format!("parse error: {e}"))
-        })
-        .await;
-
-        // Unwrap the JoinHandle result, then the inner Result.
+        // Unwrap the JoinHandle result, then the inner Result. The netsh
+        // backend has a single-RSSI fallback (`netsh wlan show interfaces`);
+        // the macOS helper already includes the connected interface in its
+        // scan output, so there is no separate fallback for it.
+        let is_netsh = matches!(backend, WifiScanBackend::Netsh);
         let observations = match bssid_scan_result {
             Ok(Ok(obs)) if !obs.is_empty() => obs,
             Ok(Ok(_empty)) => {
                 debug!("Multi-BSSID scan returned 0 observations, falling back");
-                windows_wifi_fallback_tick(&state, seq).await;
+                if is_netsh {
+                    windows_wifi_fallback_tick(&state, seq).await;
+                }
                 continue;
             }
             Ok(Err(e)) => {
                 warn!("Multi-BSSID scan error: {e}, falling back");
-                windows_wifi_fallback_tick(&state, seq).await;
+                if is_netsh {
+                    windows_wifi_fallback_tick(&state, seq).await;
+                }
                 continue;
             }
             Err(join_err) => {
@@ -2747,7 +2803,7 @@ async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
 
         // ── Step 6: Update shared state ──────────────────────────────
         let mut s = state.write().await;
-        s.source = format!("wifi:{ssid}");
+        s.source = format!("{source_prefix}:{ssid}");
         s.rssi_history.push_back(first_rssi);
         if s.rssi_history.len() > 60 {
             s.rssi_history.pop_front();
@@ -2792,7 +2848,7 @@ async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
         let mut update = SensingUpdate {
             msg_type: "sensing_update".to_string(),
             timestamp: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
-            source: format!("wifi:{ssid}"),
+            source: format!("{source_prefix}:{ssid}"),
             tick,
             nodes: vec![NodeInfo {
                 node_id: 0,
@@ -3129,6 +3185,14 @@ fn plan_source(requested: &str, esp32_detected: bool, wifi_detected: bool) -> So
             run_simulator: false,
             run_wifi: true,
         },
+        // ADR-025: macOS CoreWLAN RSSI scanning via the mac_wifi Swift
+        // helper. Same task as "wifi" with the macOS scan backend.
+        "macos" => SourcePlan {
+            initial_source: "macos".to_string(),
+            bind_udp: false,
+            run_simulator: false,
+            run_wifi: true,
+        },
         // Unknown source — preserve it verbatim, no tasks (caller's policy).
         other => SourcePlan {
             initial_source: other.to_string(),
@@ -3181,6 +3245,17 @@ mod issue_1004_source_plan_tests {
         assert!(!plan.bind_udp);
         assert!(!plan.run_simulator);
         assert_eq!(plan.initial_source, "wifi");
+    }
+
+    // ADR-025: explicit `--source macos` runs the wifi pipeline task (with the
+    // CoreWLAN backend selected at spawn time) and nothing else.
+    #[test]
+    fn explicit_macos_runs_wifi_pipeline_no_udp() {
+        let plan = plan_source("macos", false, false);
+        assert!(plan.run_wifi);
+        assert!(!plan.bind_udp);
+        assert!(!plan.run_simulator);
+        assert_eq!(plan.initial_source, "macos");
     }
 
     // Explicit `--source simulated` is a hard offline override: it must NOT bind
@@ -8102,7 +8177,25 @@ async fn main() {
         tokio::spawn(broadcast_tick_task(state.clone(), args.tick_ms));
     }
     if plan.run_wifi {
-        tokio::spawn(windows_wifi_task(state.clone(), args.tick_ms));
+        if source == "macos" {
+            #[cfg(target_os = "macos")]
+            tokio::spawn(windows_wifi_task(
+                state.clone(),
+                args.tick_ms,
+                WifiScanBackend::MacosHelper(args.mac_wifi_helper.clone()),
+            ));
+            #[cfg(not(target_os = "macos"))]
+            {
+                error!("--source macos requires a macOS build (ADR-025)");
+                std::process::exit(2);
+            }
+        } else {
+            tokio::spawn(windows_wifi_task(
+                state.clone(),
+                args.tick_ms,
+                WifiScanBackend::Netsh,
+            ));
+        }
     }
     if plan.run_simulator {
         tokio::spawn(simulated_data_task(state.clone(), args.tick_ms));

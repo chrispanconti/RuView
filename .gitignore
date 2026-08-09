@@ -299,3 +299,8 @@ ruvector.db
 # snapshots + the generated session-secret) — never tracked
 v2/crates/wifi-densepose-sensing-server/data/
 *.proptest-regressions
+
+# ADR-025 macOS CoreWLAN helper — compiled binary (build with tools/macos-wifi-scan/build.sh)
+v2/tools/macos-wifi-scan/mac_wifi
+# session-secret written when the server runs from the v2/ cwd
+v2/data/

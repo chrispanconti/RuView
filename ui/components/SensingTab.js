@@ -223,9 +223,16 @@ export class SensingTab {
 
     if (banner) {
       // Map the service's dataSource to banner text and CSS modifier class.
+      // Live label is honest about the actual capture tier: ESP32 = full CSI;
+      // wifi/macos = OS RSSI scanning (no CSI, no pose-grade fidelity).
       const dataSource = sensingService.dataSource;
+      const family = (sensingService.serverSource || '').split(':')[0];
+      const liveText = family === 'esp32' ? 'LIVE \u2014 ESP32 HARDWARE (CSI)' :
+                       family === 'wifi'  ? 'LIVE \u2014 WINDOWS WIFI (RSSI)' :
+                       family === 'macos' ? 'LIVE \u2014 MACOS WIFI (RSSI)' :
+                       'LIVE';
       const bannerConfig = {
-        'live':              { text: 'LIVE \u2014 ESP32 HARDWARE',           cls: 'sensing-source-live' },
+        'live':              { text: liveText,                             cls: 'sensing-source-live' },
         'server-simulated':  { text: 'SIMULATED \u2014 NO HARDWARE',        cls: 'sensing-source-server-sim' },
         'reconnecting':      { text: 'RECONNECTING...',                    cls: 'sensing-source-reconnecting' },
         'simulated':         { text: 'OFFLINE \u2014 CLIENT SIMULATION',    cls: 'sensing-source-simulated' },

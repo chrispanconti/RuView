@@ -323,9 +323,12 @@ class SensingService {
    */
   _applyServerSource(rawSource) {
     this._serverSource = rawSource;
-    if (rawSource === 'esp32' || rawSource === 'wifi' || rawSource === 'live') {
+    // Live sources may carry an SSID suffix, e.g. "wifi:MyNet" (ADR-022) or
+    // "macos:MyNet" (ADR-025) — classify on the family before the colon.
+    const family = (rawSource || '').split(':')[0];
+    if (family === 'esp32' || family === 'wifi' || family === 'macos' || family === 'live') {
       this._setDataSource('live');
-    } else if (rawSource === 'simulated' || rawSource === 'simulate') {
+    } else if (family === 'simulated' || family === 'simulate') {
       this._setDataSource('server-simulated');
     } else {
       // Unknown source — show as server-simulated to be safe
