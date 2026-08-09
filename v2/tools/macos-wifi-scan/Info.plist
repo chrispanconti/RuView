@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.ruview.mac-wifi-scan</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Scans ambient Bluetooth LE advertisements (signal strength only) as additional RF sources for WiFi sensing. No connections are made and no payload data is stored.</string>
+</dict>
+</plist>
