@@ -493,4 +493,73 @@ menu "Onboard LED (ADR-183)"
             edge motion_energy that maps to the top (yellow) of the viridis
             colormap, in milli-units (250 = 0.25). Lower = more sensitive
             (reaches yellow with less motion).
+
+    config LED_IDENTIFY_BOOT
+        bool "Blink node_id at boot so each board says which one it is"
+        default y
+        help
+            At boot, blink the onboard WS2812 node_id times in a per-node
+            colour, pause, and repeat for LED_IDENTIFY_SECONDS — then hand the
+            LED to the behaviour above. Power-cycle a node to ask it which one
+            it is: one blink = N1, two = N2, three = N3.
+
+            Blink COUNT is the signal (countable across a room, colour-blind
+            safe); the colour is a secondary cue. Costs nothing after the
+            window closes — the timer stops itself.
+
+    config LED_IDENTIFY_SECONDS
+        int "How long the identity blink runs at boot (seconds)"
+        depends on LED_IDENTIFY_BOOT
+        default 12
+        range 1 120
+        help
+            Long enough to walk to each board and count. The node streams CSI
+            normally throughout — the blink is a timer, it does not block boot.
+
+    config LED_PLACE_MODE
+        bool "PLACE mode: breathe a placement colour after the identity blink"
+        default y
+        depends on LED_IDENTIFY_BOOT || LED_GAMMA_VIZ
+        help
+            For LED_PLACE_SECONDS after the identity blink the LED breathes at 1 Hz in a
+            placement grade: green GOOD, cyan MARGINAL, blue TOO_CLOSE, red POOR (link poor
+            or filter_mac mismatch), amber 4 Hz blink NOT ASSOCIATED. Then the 40 Hz motion
+            viz takes over. Amber blink is also shown in the viz whenever the STA has no AP.
+
+    config LED_PLACE_SECONDS
+        int "How long PLACE mode runs (seconds)"
+        depends on LED_PLACE_MODE
+        default 60
+        range 5 600
+
+    config LED_PLACE_RSSI_TOO_CLOSE_DBM
+        int "RSSI above this (dBm) = TOO_CLOSE (blue)"
+        depends on LED_PLACE_MODE
+        default -45
+        range -90 0
+
+    config LED_PLACE_RSSI_GOOD_MIN_DBM
+        int "RSSI at/above this (dBm) with full yield = GOOD (green)"
+        depends on LED_PLACE_MODE
+        default -62
+        range -90 0
+
+    config LED_PLACE_RSSI_WEAK_DBM
+        int "RSSI below this (dBm) = POOR (red)"
+        depends on LED_PLACE_MODE
+        default -70
+        range -100 0
+
+    config LED_PLACE_PPS_MIN
+        int "CSI packets/s at/above this = full yield"
+        depends on LED_PLACE_MODE
+        default 10
+        range 1 200
+
+    config LED_PLACE_PPS_POOR
+        int "CSI packets/s below this = POOR (red)"
+        depends on LED_PLACE_MODE
+        default 5
+        range 0 200
+
 endmenu

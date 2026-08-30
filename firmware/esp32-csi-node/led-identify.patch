@@ -1,0 +1,188 @@
+--- a/main/main.c
++++ b/main/main.c
+@@ -151,6 +151,13 @@
+     }
+ }
+ 
++#if CONFIG_LED_GAMMA_VIZ || CONFIG_LED_IDENTIFY_BOOT
++/* Onboard WS2812 handle + viz timer, shared by the boot identity blink and the
++ * 40 Hz gamma viz. The blink owns the LED first and hands it over when it ends. */
++static led_strip_handle_t s_viz_led;
++static esp_timer_handle_t s_viz_timer;
++#endif
++
+ #if CONFIG_LED_GAMMA_VIZ
+ /* Viridis colormap (60 steps), generated from ruv-neural-viz::ColorMap::viridis()
+  * — the rUv-Neural brain-topology colormap, now no_std (ruvnet/ruv-neural#3 /
+@@ -170,7 +177,6 @@
+     {156,213, 74},{167,215, 70},{178,217, 66},{188,219, 62},{199,221, 58},
+     {210,223, 54},{221,225, 49},{231,227, 45},{242,229, 41},{253,231, 37},
+ };
+-static led_strip_handle_t s_viz_led;
+ 
+ /* motion_energy that saturates the colormap to yellow (CONFIG, milli-units). */
+ #define LED_MOTION_FULLSCALE ((float)CONFIG_LED_MOTION_FULLSCALE_MILLI / 1000.0f)
+@@ -199,6 +205,65 @@
+ }
+ #endif /* CONFIG_LED_GAMMA_VIZ */
+ 
++#if CONFIG_LED_IDENTIFY_BOOT
++/* Boot identity blink — "which physical board is this?"
++ *
++ * The 40 Hz motion viz above renders the same thing on every node, so it can
++ * tell you a node is moving but never WHICH node you are holding. This blinks
++ * the LED node_id times in a per-node colour, pauses, and repeats for
++ * CONFIG_LED_IDENTIFY_SECONDS, then hands the LED to that viz. Power-cycle a
++ * node to ask it which one it is: one blink = N1, two = N2, three = N3.
++ *
++ * Blink COUNT is the primary signal — countable across a room and safe for
++ * colour-blind viewers; the colour is a secondary at-a-glance cue.
++ */
++#define ID_ON_MS    250u
++#define ID_OFF_MS   250u
++#define ID_GAP_MS  1200u
++#define ID_TICK_MS   25u
++
++static const uint8_t IDENTIFY_RGB[][3] = {
++    {200,   0,   0},   /* N1 red     */
++    {  0, 170,   0},   /* N2 green   */
++    {  0,  70, 230},   /* N3 blue    */
++    {210, 110,   0},   /* N4 amber   */
++    {  0, 160, 170},   /* N5 cyan    */
++    {190,   0, 170},   /* N6 magenta */
++};
++#define IDENTIFY_COLOURS (sizeof(IDENTIFY_RGB) / sizeof(IDENTIFY_RGB[0]))
++
++static uint8_t s_id_blinks = 1;
++static const uint8_t *s_id_rgb = IDENTIFY_RGB[0];
++static uint32_t s_id_elapsed_ms;
++static esp_timer_handle_t s_id_timer;
++
++static void led_identify_cb(void *arg)
++{
++    (void)arg;
++    const uint32_t group = (uint32_t)s_id_blinks * (ID_ON_MS + ID_OFF_MS);
++    const uint32_t phase = s_id_elapsed_ms % (group + ID_GAP_MS);
++    const bool on = phase < group && (phase % (ID_ON_MS + ID_OFF_MS)) < ID_ON_MS;
++
++    if (on) {
++        led_strip_set_pixel(s_viz_led, 0, s_id_rgb[0], s_id_rgb[1], s_id_rgb[2]);
++    } else {
++        led_strip_set_pixel(s_viz_led, 0, 0, 0, 0);
++    }
++    led_strip_refresh(s_viz_led);
++
++    s_id_elapsed_ms += ID_TICK_MS;
++    if (s_id_elapsed_ms < (uint32_t)CONFIG_LED_IDENTIFY_SECONDS * 1000u) return;
++
++    /* Done. Leave the LED dark, then hand over to the 40 Hz motion viz.
++     * Stopping a periodic timer from inside its own callback is supported by
++     * esp_timer, and so is starting another one. */
++    esp_timer_stop(s_id_timer);
++    led_strip_set_pixel(s_viz_led, 0, 0, 0, 0);
++    led_strip_refresh(s_viz_led);
++    if (s_viz_timer) esp_timer_start_periodic(s_viz_timer, 12500);
++}
++#endif /* CONFIG_LED_IDENTIFY_BOOT */
++
+ void app_main(void)
+ {
+     /* Initialize NVS */
+@@ -231,8 +296,9 @@
+     /* Onboard WS2812. C6 wires the LED to GPIO 8; S3 to GPIO 38 (DevKitC-1 v1.0)
+      * or GPIO 48 (DevKitC-1 v1.1 / N16R8 — see #962). On S3 we drive 48 (the
+      * common module). On C6, GPIO 38/48 don't exist (only 0-30) — gate by target.
+-     * Behaviour is set by CONFIG_LED_GAMMA_VIZ (ADR-183): on = 40 Hz gamma flicker
+-     * coloured by CSI motion; off = clear the LED at boot. */
++     * Behaviour: CONFIG_LED_IDENTIFY_BOOT blinks node_id at boot (which board
++     * is this?), then CONFIG_LED_GAMMA_VIZ (ADR-183) takes over with the 40 Hz
++     * gamma flicker coloured by CSI motion. Both off = clear the LED at boot. */
+ #if defined(CONFIG_IDF_TARGET_ESP32C6)
+     const int led_gpio = 8;
+ #else
+@@ -249,26 +315,49 @@
+         .resolution_hz = 10 * 1000 * 1000, // 10MHz
+         .flags.with_dma = false,
+     };
+-#if CONFIG_LED_GAMMA_VIZ
++#if CONFIG_LED_GAMMA_VIZ || CONFIG_LED_IDENTIFY_BOOT
+     if (led_strip_new_rmt_device(&strip_config, &rmt_config, &s_viz_led) == ESP_OK) {
++        led_strip_clear(s_viz_led);
++#if CONFIG_LED_GAMMA_VIZ
+         const esp_timer_create_args_t viz_args = {
+             .callback = &led_gamma_40hz_cb,
+             .name = "led_gamma_40hz",
+         };
+-        esp_timer_handle_t viz_timer;
+-        if (esp_timer_create(&viz_args, &viz_timer) == ESP_OK) {
+-            esp_timer_start_periodic(viz_timer, 12500); // 12.5 ms toggle → 40 Hz square wave
+-            ESP_LOGI(TAG, "Onboard WS2812: 40 Hz gamma flicker (GENUS), colour=CSI motion via ruv-neural-viz, GPIO %d", led_gpio);
++        if (esp_timer_create(&viz_args, &s_viz_timer) != ESP_OK) s_viz_timer = NULL;
++#endif
++#if CONFIG_LED_IDENTIFY_BOOT
++        /* Use the early-captured node_id: wifi_init_sta() can corrupt
++         * g_nvs_config (#232/#375/#390), and the accessor is the documented
++         * source. Clamp so the burst stays countable. */
++        uint8_t id = csi_collector_get_node_id();
++        s_id_blinks = (id == 0) ? 1 : (id > 9 ? 9 : id);
++        s_id_rgb = IDENTIFY_RGB[(s_id_blinks - 1) % IDENTIFY_COLOURS];
++        const esp_timer_create_args_t id_args = {
++            .callback = &led_identify_cb,
++            .name = "led_identify",
++        };
++        if (esp_timer_create(&id_args, &s_id_timer) == ESP_OK &&
++            esp_timer_start_periodic(s_id_timer, ID_TICK_MS * 1000) == ESP_OK) {
++            ESP_LOGI(TAG, "Onboard WS2812: identity blink = %u x, %d s, GPIO %d",
++                     (unsigned)s_id_blinks, CONFIG_LED_IDENTIFY_SECONDS, led_gpio);
++        } else if (s_viz_timer) {
++            esp_timer_start_periodic(s_viz_timer, 12500);  /* blink unavailable */
+         }
++#else
++        if (s_viz_timer) esp_timer_start_periodic(s_viz_timer, 12500);
++#endif
++#if CONFIG_LED_GAMMA_VIZ
++        ESP_LOGI(TAG, "Onboard WS2812: 40 Hz gamma flicker (GENUS), colour=CSI motion via ruv-neural-viz, GPIO %d", led_gpio);
++#endif
+     }
+ #else
+-    /* Viz disabled — clear the onboard LED at boot and release the RMT channel. */
++    /* Both LED features disabled — clear the LED at boot, release the RMT channel. */
+     led_strip_handle_t led_strip;
+     if (led_strip_new_rmt_device(&strip_config, &rmt_config, &led_strip) == ESP_OK) {
+         led_strip_clear(led_strip);
+         led_strip_del(led_strip);
+     }
+-#endif /* CONFIG_LED_GAMMA_VIZ */
++#endif /* CONFIG_LED_GAMMA_VIZ || CONFIG_LED_IDENTIFY_BOOT */
+ 
+     /* ADR-110 P4: 802.15.4 mesh time-sync (C6 only).
+      * Initialized BEFORE WiFi so it's available even when WiFi STA can't
+--- a/main/Kconfig.projbuild
++++ b/main/Kconfig.projbuild
+@@ -493,4 +493,26 @@
+             edge motion_energy that maps to the top (yellow) of the viridis
+             colormap, in milli-units (250 = 0.25). Lower = more sensitive
+             (reaches yellow with less motion).
++
++    config LED_IDENTIFY_BOOT
++        bool "Blink node_id at boot so each board says which one it is"
++        default y
++        help
++            At boot, blink the onboard WS2812 node_id times in a per-node
++            colour, pause, and repeat for LED_IDENTIFY_SECONDS — then hand the
++            LED to the behaviour above. Power-cycle a node to ask it which one
++            it is: one blink = N1, two = N2, three = N3.
++
++            Blink COUNT is the signal (countable across a room, colour-blind
++            safe); the colour is a secondary cue. Costs nothing after the
++            window closes — the timer stops itself.
++
++    config LED_IDENTIFY_SECONDS
++        int "How long the identity blink runs at boot (seconds)"
++        depends on LED_IDENTIFY_BOOT
++        default 12
++        range 1 120
++        help
++            Long enough to walk to each board and count. The node streams CSI
++            normally throughout — the blink is a timer, it does not block boot.
+ endmenu

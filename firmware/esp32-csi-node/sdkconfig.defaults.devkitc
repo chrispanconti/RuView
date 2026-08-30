@@ -14,3 +14,6 @@
 #     "rm -rf build sdkconfig && idf.py -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;sdkconfig.defaults.devkitc' set-target esp32s3 && idf.py -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;sdkconfig.defaults.devkitc' build"
 
 # CONFIG_DISPLAY_ENABLE is not set
+
+# Onboard LED (ADR-183): keep the SENSE full scale explicit (2026-08-30: Task 0 Step 4 skipped, floor value).
+CONFIG_LED_MOTION_FULLSCALE_MILLI=250

@@ -21,6 +21,7 @@
 #include "led_strip.h"
 
 #include "csi_collector.h"
+#include "led_place.h"
 #include "stream_sender.h"
 #include "nvs_config.h"
 #include "edge_processing.h"
@@ -74,7 +75,16 @@ static void event_handler(void *arg, esp_event_base_t event_base,
             s_retry_num++;
             ESP_LOGI(TAG, "Retrying WiFi connection (%d/%d)", s_retry_num, MAX_RETRY);
         } else {
+            /* Boot may proceed without Wi-Fi (wifi_init_sta stops waiting), but never
+             * give up: a hotspot blip or a router reboot longer than the retry budget used
+             * to leave the node unassociated until a power cycle (seen 2026-08-30). The
+             * driver paces these attempts (~2.4 s apart); the LED shows amber meanwhile. */
             xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+            if (s_retry_num == MAX_RETRY) {
+                ESP_LOGW(TAG, "WiFi: retry budget spent — will keep reconnecting in the background");
+                s_retry_num++;
+            }
+            esp_wifi_connect();
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
@@ -151,6 +161,35 @@ static void wifi_init_sta(void)
     }
 }
 
+#if CONFIG_LED_GAMMA_VIZ || CONFIG_LED_IDENTIFY_BOOT || CONFIG_LED_PLACE_MODE
+/* Onboard WS2812 handle + viz timer, shared by the boot identity blink, the PLACE
+ * breathing and the 40 Hz gamma viz. The blink owns the LED first and hands it over
+ * (to PLACE, then to the viz) when it ends. */
+static led_strip_handle_t s_viz_led;
+static esp_timer_handle_t s_viz_timer;
+#endif
+
+#if CONFIG_LED_PLACE_MODE || CONFIG_LED_GAMMA_VIZ
+/* Link sampler: association + RSSI + post-filter CSI yield, refreshed every 500 ms
+ * by its own esp_timer so neither the 40 Hz viz nor the 20 Hz PLACE breathing has to
+ * call into the Wi-Fi driver. Read by both LED modes. */
+static volatile led_place_input_t s_link = { .associated = false, .rssi_dbm = -100, .pkt_per_sec = 0 };
+static esp_timer_handle_t s_link_timer;
+static void led_link_sample_cb(void *arg)
+{
+    (void)arg;
+    wifi_ap_record_t ap;
+    led_place_input_t in;
+    in.associated  = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    in.rssi_dbm    = in.associated ? ap.rssi : (int8_t)-100;
+    in.pkt_per_sec = csi_collector_get_pkt_yield_per_sec();
+    static bool was_assoc = true;
+    if (was_assoc && !in.associated) ESP_LOGW(TAG, "LED: not associated — amber blink");
+    was_assoc = in.associated;
+    s_link = in;
+}
+#endif
+
 #if CONFIG_LED_GAMMA_VIZ
 /* Viridis colormap (60 steps), generated from ruv-neural-viz::ColorMap::viridis()
  * — the rUv-Neural brain-topology colormap, now no_std (ruvnet/ruv-neural#3 /
@@ -170,7 +209,6 @@ static const uint8_t VIRIDIS_LUT[60][3] = {
     {156,213, 74},{167,215, 70},{178,217, 66},{188,219, 62},{199,221, 58},
     {210,223, 54},{221,225, 49},{231,227, 45},{242,229, 41},{253,231, 37},
 };
-static led_strip_handle_t s_viz_led;
 
 /* motion_energy that saturates the colormap to yellow (CONFIG, milli-units). */
 #define LED_MOTION_FULLSCALE ((float)CONFIG_LED_MOTION_FULLSCALE_MILLI / 1000.0f)
@@ -184,6 +222,15 @@ static void led_gamma_40hz_cb(void *arg)
     static bool on = false;
     on = !on;
     if (on) {
+#if CONFIG_LED_PLACE_MODE
+        if (!s_link.associated) {                 /* no AP: amber 4 Hz blink beats the motion colour */
+            static uint32_t ticks = 0; ticks++;
+            const bool blink_on = ((ticks / 10u) % 2u) == 0u;   /* 10 ON-phases = 125 ms */
+            led_strip_set_pixel(s_viz_led, 0, blink_on ? 210 : 0, blink_on ? 110 : 0, 0);
+            led_strip_refresh(s_viz_led);
+            return;
+        }
+#endif
         edge_vitals_pkt_t v;
         float m = edge_get_vitals(&v) ? v.motion_energy : 0.0f;
         float norm = m / LED_MOTION_FULLSCALE;
@@ -198,6 +245,117 @@ static void led_gamma_40hz_cb(void *arg)
     led_strip_refresh(s_viz_led);
 }
 #endif /* CONFIG_LED_GAMMA_VIZ */
+
+#if CONFIG_LED_PLACE_MODE
+/* PLACE mode — "is this node placed well?" — LED_PLACE_SECONDS of 1 Hz breathing in a
+ * placement grade (led_place.c, host-tested), between the identity blink and the viz. */
+#define PLACE_TICK_MS 50u
+static esp_timer_handle_t s_place_timer;
+static uint32_t s_place_elapsed_ms;
+static const led_place_thresholds_t PLACE_TH = {
+    .rssi_too_close_dbm = CONFIG_LED_PLACE_RSSI_TOO_CLOSE_DBM,
+    .rssi_good_min_dbm  = CONFIG_LED_PLACE_RSSI_GOOD_MIN_DBM,
+    .rssi_weak_dbm      = CONFIG_LED_PLACE_RSSI_WEAK_DBM,
+    .pps_min            = CONFIG_LED_PLACE_PPS_MIN,
+    .pps_poor           = CONFIG_LED_PLACE_PPS_POOR,
+};
+static void led_place_cb(void *arg)
+{
+    (void)arg;
+    led_place_input_t in = s_link;
+    led_place_grade_t g = led_place_grade(&in, &PLACE_TH);
+    uint8_t c[3];
+    const bool blink_on = ((s_place_elapsed_ms / 125u) % 2u) == 0u;      /* 4 Hz for UNASSOCIATED */
+    led_place_rgb(g, led_place_breath(s_place_elapsed_ms), blink_on, c);
+    led_strip_set_pixel(s_viz_led, 0, c[0], c[1], c[2]);
+    led_strip_refresh(s_viz_led);
+    if (s_place_elapsed_ms % 5000u == 0u)
+        ESP_LOGI(TAG, "PLACE: %s rssi=%d pps=%u", led_place_grade_name(g), (int)in.rssi_dbm, (unsigned)in.pkt_per_sec);
+    s_place_elapsed_ms += PLACE_TICK_MS;
+    if (s_place_elapsed_ms < (uint32_t)CONFIG_LED_PLACE_SECONDS * 1000u) return;
+    esp_timer_stop(s_place_timer);
+    led_strip_set_pixel(s_viz_led, 0, 0, 0, 0);
+    led_strip_refresh(s_viz_led);
+#if CONFIG_LED_GAMMA_VIZ
+    if (s_viz_timer) esp_timer_start_periodic(s_viz_timer, 12500);
+#endif
+}
+/* Start PLACE mode (from the identity blink's handover, or directly at boot). */
+static void led_place_start(void)
+{
+    s_place_elapsed_ms = 0;
+    if (s_place_timer && esp_timer_start_periodic(s_place_timer, PLACE_TICK_MS * 1000) == ESP_OK) {
+        ESP_LOGI(TAG, "Onboard WS2812: PLACE mode %d s after identity", CONFIG_LED_PLACE_SECONDS);
+        return;
+    }
+#if CONFIG_LED_GAMMA_VIZ
+    if (s_viz_timer) esp_timer_start_periodic(s_viz_timer, 12500);      /* PLACE unavailable: straight to viz */
+#endif
+}
+#endif /* CONFIG_LED_PLACE_MODE */
+
+#if CONFIG_LED_IDENTIFY_BOOT
+/* Boot identity blink — "which physical board is this?"
+ *
+ * The 40 Hz motion viz above renders the same thing on every node, so it can
+ * tell you a node is moving but never WHICH node you are holding. This blinks
+ * the LED node_id times in a per-node colour, pauses, and repeats for
+ * CONFIG_LED_IDENTIFY_SECONDS, then hands the LED to that viz. Power-cycle a
+ * node to ask it which one it is: one blink = N1, two = N2, three = N3.
+ *
+ * Blink COUNT is the primary signal — countable across a room and safe for
+ * colour-blind viewers; the colour is a secondary at-a-glance cue.
+ */
+#define ID_ON_MS    250u
+#define ID_OFF_MS   250u
+#define ID_GAP_MS  1200u
+#define ID_TICK_MS   25u
+
+static const uint8_t IDENTIFY_RGB[][3] = {
+    {200,   0,   0},   /* N1 red     */
+    {  0, 170,   0},   /* N2 green   */
+    {  0,  70, 230},   /* N3 blue    */
+    {210, 110,   0},   /* N4 amber   */
+    {  0, 160, 170},   /* N5 cyan    */
+    {190,   0, 170},   /* N6 magenta */
+};
+#define IDENTIFY_COLOURS (sizeof(IDENTIFY_RGB) / sizeof(IDENTIFY_RGB[0]))
+
+static uint8_t s_id_blinks = 1;
+static const uint8_t *s_id_rgb = IDENTIFY_RGB[0];
+static uint32_t s_id_elapsed_ms;
+static esp_timer_handle_t s_id_timer;
+
+static void led_identify_cb(void *arg)
+{
+    (void)arg;
+    const uint32_t group = (uint32_t)s_id_blinks * (ID_ON_MS + ID_OFF_MS);
+    const uint32_t phase = s_id_elapsed_ms % (group + ID_GAP_MS);
+    const bool on = phase < group && (phase % (ID_ON_MS + ID_OFF_MS)) < ID_ON_MS;
+
+    if (on) {
+        led_strip_set_pixel(s_viz_led, 0, s_id_rgb[0], s_id_rgb[1], s_id_rgb[2]);
+    } else {
+        led_strip_set_pixel(s_viz_led, 0, 0, 0, 0);
+    }
+    led_strip_refresh(s_viz_led);
+
+    s_id_elapsed_ms += ID_TICK_MS;
+    if (s_id_elapsed_ms < (uint32_t)CONFIG_LED_IDENTIFY_SECONDS * 1000u) return;
+
+    /* Done. Leave the LED dark, then hand over to the 40 Hz motion viz.
+     * Stopping a periodic timer from inside its own callback is supported by
+     * esp_timer, and so is starting another one. */
+    esp_timer_stop(s_id_timer);
+    led_strip_set_pixel(s_viz_led, 0, 0, 0, 0);
+    led_strip_refresh(s_viz_led);
+#if CONFIG_LED_PLACE_MODE
+    led_place_start();
+#elif CONFIG_LED_GAMMA_VIZ
+    if (s_viz_timer) esp_timer_start_periodic(s_viz_timer, 12500);
+#endif
+}
+#endif /* CONFIG_LED_IDENTIFY_BOOT */
 
 void app_main(void)
 {
@@ -231,8 +389,9 @@ void app_main(void)
     /* Onboard WS2812. C6 wires the LED to GPIO 8; S3 to GPIO 38 (DevKitC-1 v1.0)
      * or GPIO 48 (DevKitC-1 v1.1 / N16R8 — see #962). On S3 we drive 48 (the
      * common module). On C6, GPIO 38/48 don't exist (only 0-30) — gate by target.
-     * Behaviour is set by CONFIG_LED_GAMMA_VIZ (ADR-183): on = 40 Hz gamma flicker
-     * coloured by CSI motion; off = clear the LED at boot. */
+     * Behaviour: CONFIG_LED_IDENTIFY_BOOT blinks node_id at boot (which board
+     * is this?), then CONFIG_LED_GAMMA_VIZ (ADR-183) takes over with the 40 Hz
+     * gamma flicker coloured by CSI motion. Both off = clear the LED at boot. */
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
     const int led_gpio = 8;
 #else
@@ -249,26 +408,65 @@ void app_main(void)
         .resolution_hz = 10 * 1000 * 1000, // 10MHz
         .flags.with_dma = false,
     };
-#if CONFIG_LED_GAMMA_VIZ
+#if CONFIG_LED_GAMMA_VIZ || CONFIG_LED_IDENTIFY_BOOT || CONFIG_LED_PLACE_MODE
     if (led_strip_new_rmt_device(&strip_config, &rmt_config, &s_viz_led) == ESP_OK) {
+        led_strip_clear(s_viz_led);
+#if CONFIG_LED_PLACE_MODE || CONFIG_LED_GAMMA_VIZ
+        const esp_timer_create_args_t link_args = { .callback = &led_link_sample_cb, .name = "led_link" };
+        if (esp_timer_create(&link_args, &s_link_timer) == ESP_OK) esp_timer_start_periodic(s_link_timer, 500 * 1000);
+#endif
+#if CONFIG_LED_PLACE_MODE
+        const esp_timer_create_args_t place_args = { .callback = &led_place_cb, .name = "led_place" };
+        if (esp_timer_create(&place_args, &s_place_timer) != ESP_OK) s_place_timer = NULL;
+#endif
+#if CONFIG_LED_GAMMA_VIZ
         const esp_timer_create_args_t viz_args = {
             .callback = &led_gamma_40hz_cb,
             .name = "led_gamma_40hz",
         };
-        esp_timer_handle_t viz_timer;
-        if (esp_timer_create(&viz_args, &viz_timer) == ESP_OK) {
-            esp_timer_start_periodic(viz_timer, 12500); // 12.5 ms toggle → 40 Hz square wave
-            ESP_LOGI(TAG, "Onboard WS2812: 40 Hz gamma flicker (GENUS), colour=CSI motion via ruv-neural-viz, GPIO %d", led_gpio);
+        if (esp_timer_create(&viz_args, &s_viz_timer) != ESP_OK) s_viz_timer = NULL;
+#endif
+#if CONFIG_LED_IDENTIFY_BOOT
+        /* Use the early-captured node_id: wifi_init_sta() can corrupt
+         * g_nvs_config (#232/#375/#390), and the accessor is the documented
+         * source. Clamp so the burst stays countable. */
+        uint8_t id = csi_collector_get_node_id();
+        s_id_blinks = (id == 0) ? 1 : (id > 9 ? 9 : id);
+        s_id_rgb = IDENTIFY_RGB[(s_id_blinks - 1) % IDENTIFY_COLOURS];
+        const esp_timer_create_args_t id_args = {
+            .callback = &led_identify_cb,
+            .name = "led_identify",
+        };
+        if (esp_timer_create(&id_args, &s_id_timer) == ESP_OK &&
+            esp_timer_start_periodic(s_id_timer, ID_TICK_MS * 1000) == ESP_OK) {
+            ESP_LOGI(TAG, "Onboard WS2812: identity blink = %u x, %d s, GPIO %d",
+                     (unsigned)s_id_blinks, CONFIG_LED_IDENTIFY_SECONDS, led_gpio);
+        } else {
+#if CONFIG_LED_PLACE_MODE
+            led_place_start();                                   /* blink unavailable */
+#else
+            if (s_viz_timer) esp_timer_start_periodic(s_viz_timer, 12500);  /* blink unavailable */
+#endif
         }
+#else
+#if CONFIG_LED_PLACE_MODE
+        led_place_start();
+#else
+        if (s_viz_timer) esp_timer_start_periodic(s_viz_timer, 12500);
+#endif
+#endif
+#if CONFIG_LED_GAMMA_VIZ
+        ESP_LOGI(TAG, "Onboard WS2812: 40 Hz gamma flicker (GENUS), colour=CSI motion via ruv-neural-viz, GPIO %d", led_gpio);
+#endif
     }
 #else
-    /* Viz disabled — clear the onboard LED at boot and release the RMT channel. */
+    /* All LED features disabled — clear the LED at boot, release the RMT channel. */
     led_strip_handle_t led_strip;
     if (led_strip_new_rmt_device(&strip_config, &rmt_config, &led_strip) == ESP_OK) {
         led_strip_clear(led_strip);
         led_strip_del(led_strip);
     }
-#endif /* CONFIG_LED_GAMMA_VIZ */
+#endif /* CONFIG_LED_GAMMA_VIZ || CONFIG_LED_IDENTIFY_BOOT || CONFIG_LED_PLACE_MODE */
 
     /* ADR-110 P4: 802.15.4 mesh time-sync (C6 only).
      * Initialized BEFORE WiFi so it's available even when WiFi STA can't

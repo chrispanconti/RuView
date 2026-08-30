@@ -15,7 +15,8 @@ CC      ?= cc
 CFLAGS  ?= -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter \
            -D_POSIX_C_SOURCE=199309L \
            -I. -I$(MAIN_DIR)
-LDLIBS  ?= -lrt
+# librt is Linux-only (clock_gettime lives in libc on macOS); link it only there.
+LDLIBS  ?= $(if $(filter Darwin,$(shell uname -s)),,-lrt)
 
 # Pure-C sources under test. We compile only the files that have no
 # ESP-IDF dependency in their bodies: rv_feature_state.c is 100% pure.
@@ -29,7 +30,7 @@ FEATURE_STATE_SRCS := $(MAIN_DIR)/rv_feature_state.c
 # before including the .c. The decide() body itself has no ESP-IDF deps.
 # Simpler: just recompile decide() here via a small shim.
 
-TESTS := test_adaptive_controller test_rv_feature_state test_rv_mesh
+TESTS := test_adaptive_controller test_rv_feature_state test_rv_mesh test_led_place
 
 all: $(TESTS)
 
@@ -46,12 +47,18 @@ test_rv_mesh: test_rv_mesh.c $(MAIN_DIR)/rv_mesh.c $(MAIN_DIR)/rv_mesh.h $(FEATU
 	    test_rv_mesh.c $(MAIN_DIR)/rv_mesh.c $(FEATURE_STATE_SRCS) \
 	    -o $@ $(LDLIBS)
 
+# PLACE-mode LED grade/colour: pure C, no ESP-IDF.
+test_led_place: test_led_place.c $(MAIN_DIR)/led_place.c $(MAIN_DIR)/led_place.h
+	$(CC) $(CFLAGS) test_led_place.c $(MAIN_DIR)/led_place.c -o $@ $(LDLIBS) -lm
+
 check: all
 	./test_adaptive_controller
 	@echo ""
 	./test_rv_feature_state
 	@echo ""
 	./test_rv_mesh
+	@echo ""
+	./test_led_place
 
 clean:
 	rm -f $(TESTS) *.o
